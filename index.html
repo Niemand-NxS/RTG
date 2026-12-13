@@ -433,6 +433,7 @@ document.addEventListener('dblclick',function(e){e.preventDefault();},o);
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <textarea id="src" hidden spellcheck="false">
 (()=>{
 'use strict';
@@ -5304,36 +5305,148 @@ function mpIceWait(pc){
     pc.addEventListener('icegatheringstatechange',f);setTimeout(res,5000);
   });
 }
-function mpSend(p,m){try{if(p.dc&&p.dc.readyState==='open'){p.dc.send(JSON.stringify(m));}}catch(e){}}
-function mpBroadcast(m,except){const s=JSON.stringify(m);for(const p of MP.peers.values()){if(p.pid!==except&&p.dc&&p.dc.readyState==='open'){try{p.dc.send(s);}catch(e){}}}}
-/* Gast erzeugt das Angebot (wird ueber Firestore an den Gastgeber gereicht), Gastgeber antwortet */
-async function mpFbGuestOffer(){
+/* ---------- MQTT: Verbindungsaufbau (Signalisierung) und Notweg (Relay), solange WebRTC nicht steht ---------- */
+const MQ_BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081'];
+const MQ_CH='abc';
+let MQ_FALLBACK_MS=6000;
+const MQ={c:null,ok:false,idx:-1,subs:new Map(),base:'',hostPeers:new Map(),connecting:null,rc:0};
+function mqRand(n){
+  const A='abcdefghijklmnopqrstuvwxyz0123456789',a=new Uint32Array(n);
+  if(typeof crypto!=='undefined'&&crypto.getRandomValues){crypto.getRandomValues(a);}else{for(let i=0;i<n;i++){a[i]=Math.floor(Math.random()*4294967296);}}
+  let s='';for(let i=0;i<n;i++){s+=A.charAt(a[i]%A.length);}return s;
+}
+/* want: Broker-Index (Beitreten) oder undefined (Hosten: ersten erreichbaren Broker nehmen) */
+function mqConnect(want){
+  if(MQ.ok&&(want===undefined||want===MQ.idx)){return Promise.resolve();}
+  if(MQ.connecting){return MQ.connecting;}
+  MQ.connecting=new Promise((res,rej)=>{
+    if(typeof mqtt==='undefined'){MQ.connecting=null;rej({message:'MQTT-Bibliothek nicht geladen (offline?)'});return;}
+    const list=want===undefined?MQ_BROKERS.map((u,i)=>i):[want];let k=0;
+    const next=()=>{
+      if(k>=list.length){MQ.connecting=null;rej({message:'Kein MQTT-Broker erreichbar'});return;}
+      const idx=list[k++],url=MQ_BROKERS[idx];let done=false,c;
+      try{c=mqtt.connect(url,{clientId:'rtg_'+mqRand(12),clean:true,keepalive:30,connectTimeout:6000,reconnectPeriod:0});}catch(e){next();return;}
+      const to=setTimeout(()=>{if(!done){done=true;try{c.end(true);}catch(e){}next();}},7500);
+      c.on('connect',()=>{
+        if(done){return;}done=true;clearTimeout(to);
+        MQ.c=c;MQ.ok=true;MQ.idx=idx;MQ.connecting=null;mqWire(c);res();
+      });
+      c.on('error',()=>{if(!done){done=true;clearTimeout(to);try{c.end(true);}catch(e){}next();}});
+    };
+    next();
+  });
+  return MQ.connecting;
+}
+function mqWire(c){
+  c.on('message',(topic,payload)=>{
+    const h=MQ.subs.get(topic);if(!h){return;}
+    let m=null;try{m=JSON.parse(payload.toString());}catch(e){return;}
+    try{h(m);}catch(e){console.warn(e);}
+  });
+  c.on('close',()=>{if(MQ.c===c){MQ.ok=false;mqReconnect();}});
+  c.on('error',()=>{});
+}
+function mqReconnect(){
+  if(!MQ.subs.size||MQ.rc){return;}
+  MQ.rc=setTimeout(()=>{
+    MQ.rc=0;if(!MQ.subs.size){return;}
+    mqConnect(MQ.idx).then(()=>{for(const t of MQ.subs.keys()){MQ.c.subscribe(t,{qos:0});}}).catch(()=>{mqReconnect();});
+  },2500);
+}
+function mqSub(topic,fn){return new Promise((res,rej)=>{MQ.subs.set(topic,fn);MQ.c.subscribe(topic,{qos:0},err=>err?rej(err):res());});}
+function mqUnsub(topic){MQ.subs.delete(topic);try{if(MQ.c&&MQ.ok){MQ.c.unsubscribe(topic);}}catch(e){}}
+function mqPub(topic,obj){try{if(MQ.c&&MQ.ok){MQ.c.publish(topic,JSON.stringify(obj),{qos:0});}}catch(e){}}
+function mqClose(){
+  for(const t of [...MQ.subs.keys()]){mqUnsub(t);}
+  MQ.subs.clear();clearTimeout(MQ.rc);MQ.rc=0;
+  const c=MQ.c;MQ.c=null;MQ.ok=false;try{if(c){c.end(true);}}catch(e){}
+}
+function mqHostIn(m){
+  if(!m||typeof m!=='object'){return;}
+  const g=String(m.g||'');if(!g){return;}
+  if(m.t==='join'){
+    if(MQ.hostPeers.has(g)){return;}
+    if(MQ.hostPeers.size>=4){mqPub(MQ.base+'/g/'+g,{t:'full'});return;}
+    MQ.hostPeers.set(g,{placeholder:true});
+    mpHostAnswer(String(m.offer||''),g).then(r=>{
+      if(!FB.room||!FB.room.host){try{r.pend.pc.close();}catch(e){}return;}
+      MQ.hostPeers.set(g,r.pend);
+      mqPub(MQ.base+'/g/'+g,{t:'answer',sdp:r.answer});
+      setTimeout(()=>{mpRelayStart(r.pend);},MQ_FALLBACK_MS);
+    }).catch(()=>{MQ.hostPeers.delete(g);});
+  }else if(m.t==='d'){
+    const p=MQ.hostPeers.get(g);if(!p||p.placeholder){return;}
+    p.last=performance.now();
+    if(!p.opened&&!p.relay){mpRelayStart(p);}
+    try{mpMsg(p,JSON.parse(String(m.s||'')));}catch(e){}
+  }
+}
+function mqGuestIn(p,m){
+  if(!m||typeof m!=='object'){return;}
+  if(m.t==='answer'&&!p.answered){
+    p.answered=true;
+    p.pc.setRemoteDescription(mpDec(m.sdp)).catch(e=>{fbErr(e);});
+    setTimeout(()=>{mpRelayStart(p);},MQ_FALLBACK_MS);
+  }else if(m.t==='full'){
+    try{toast('Die Lobby ist voll',2500);}catch(e){}
+    fbLeaveLobby().catch(fbErr);
+  }else if(m.t==='d'){
+    p.last=performance.now();
+    if(!p.opened&&!p.relay){mpRelayStart(p);}
+    try{mpMsg(p,JSON.parse(String(m.s||'')));}catch(e){}
+  }
+}
+
+/* Uebertragung pro Mitspieler: bevorzugt WebRTC (DataChannel), sonst MQTT-Relay */
+function mpTx(p,str){
+  if(p.dc&&p.dc.readyState==='open'){try{p.dc.send(str);}catch(e){}return;}
+  if(p.relay&&MQ.ok){
+    if(MP.host){mqPub(MQ.base+'/g/'+p.gid,{t:'d',s:str});}
+    else{mqPub(MQ.base+'/in',{t:'d',g:p.gid,s:str});}
+  }
+}
+function mpSend(p,m){mpTx(p,JSON.stringify(m));}
+function mpBroadcast(m,except){const s=JSON.stringify(m);for(const p of MP.peers.values()){if(p.pid!==except){mpTx(p,s);}}}
+/* Gast: Angebot erzeugen (wird per MQTT zum Gastgeber geschickt) */
+async function mpGuestOffer(gid){
   MP.on=true;MP.host=false;MP.id='';
   if(MP.pend&&!MP.pend.opened){try{MP.pend.pc.close();}catch(e){}}
   const pc=new RTCPeerConnection(MP_ICE),dc=pc.createDataChannel('rg',{ordered:true});
-  const pend={pc,dc,pid:'h',opened:false};MP.pend=pend;mpWire(pend);
+  const pend={pc,dc,pid:'h',gid,opened:false,relay:false,rtc:false,last:performance.now()};
+  MP.pend=pend;mpWire(pend);
   await pc.setLocalDescription(await pc.createOffer());
   await mpIceWait(pc);
   return {offer:mpEnc(pc.localDescription),pend};
 }
-async function mpFbHostAnswer(offer){
+/* Gastgeber: auf ein Angebot antworten */
+async function mpHostAnswer(offer,gid){
   MP.on=true;MP.host=true;if(!MP.id){MP.id='h';}
-  const pc=new RTCPeerConnection(MP_ICE),pend={pc,dc:null,pid:null,opened:false};
+  const pc=new RTCPeerConnection(MP_ICE),pend={pc,dc:null,pid:null,gid,opened:false,relay:false,rtc:false,last:performance.now()};
   pc.ondatachannel=e=>{pend.dc=e.channel;mpWire(pend);};
+  pc.onconnectionstatechange=()=>mpRtcState(pend);
   await pc.setRemoteDescription(mpDec(offer));
   await pc.setLocalDescription(await pc.createAnswer());
   await mpIceWait(pc);
-  return mpEnc(pc.localDescription);
+  return {answer:mpEnc(pc.localDescription),pend};
+}
+function mpRtcState(p){
+  const s=p.pc.connectionState;
+  if(s==='failed'||s==='closed'){p.rtc=false;if(p.opened&&MQ.ok&&!p.closedDone){p.relay=true;mpStatus();}}
 }
 function mpWire(p){
   const dc=p.dc;if(!dc){return;}
-  dc.onopen=()=>mpOpen(p);
-  dc.onclose=()=>mpClosed(p);
-  dc.onmessage=e=>{try{mpMsg(p,JSON.parse(e.data));}catch(err){}};
-  p.pc.onconnectionstatechange=()=>{const s=p.pc.connectionState;if(s==='failed'||s==='closed'){mpClosed(p);}};
+  dc.onopen=()=>{p.rtc=true;p.relay=false;if(!p.opened){mpOpen(p);}else{mpStatus();try{toast('Direktverbindung steht',1500);}catch(e){}}};
+  dc.onclose=()=>{p.rtc=false;if(p.opened&&MQ.ok&&!p.closedDone){p.relay=true;mpStatus();}else if(!p.relay){mpClosed(p);}};
+  dc.onmessage=e=>{p.last=performance.now();try{mpMsg(p,JSON.parse(e.data));}catch(err){}};
+  p.pc.onconnectionstatechange=()=>mpRtcState(p);
+}
+/* Notweg: WebRTC steht nicht -> ueber MQTT weiterspielen (WebRTC wird im Hintergrund weiter versucht) */
+function mpRelayStart(p){
+  if(!p||p.opened||p.closedDone||p.placeholder){return;}
+  p.relay=true;mpOpen(p);
 }
 function mpOpen(p){
-  p.opened=true;
+  p.opened=true;p.last=performance.now();
   if(MP.host){
     p.pid='g'+(++MP.n);MP.peers.set(p.pid,p);
     mpSend(p,{t:'wel',id:p.pid});
@@ -5342,14 +5455,16 @@ function mpOpen(p){
   }else{
     MP.peers.set('h',p);
   }
-  try{toast('Mehrspieler: Spieler verbunden',2000);}catch(e){}
+  try{toast(p.rtc?'Mehrspieler: verbunden (direkt)':'Mehrspieler: verbunden (Relay)',2000);}catch(e){}
   mpStatus();try{fbOnOpen();}catch(e){}
 }
 function mpClosed(p){
   if(p.closedDone){return;}
   p.closedDone=true;
   const id=p.pid;
+  if(p.gid){MQ.hostPeers.delete(p.gid);}
   if(id&&MP.peers.get(id)===p){MP.peers.delete(id);}
+  try{if(p.pc){p.pc.close();}}catch(e){}
   if(MP.host){if(id){mpDrop(id);mpBroadcast({t:'bye',id},id);}}
   else{
     for(const k of [...MP.rem.keys()]){mpDrop(k);}
@@ -5360,13 +5475,17 @@ function mpClosed(p){
   mpStatus();
 }
 function mpLeave(){
-  for(const p of [...MP.peers.values()]){try{p.dc.close();p.pc.close();}catch(e){}}
+  for(const p of [...MP.peers.values()]){try{mpSend(p,{t:'leave'});}catch(e){}}
+  for(const p of [...MP.peers.values()]){try{if(p.dc){p.dc.close();}if(p.pc){p.pc.close();}}catch(e){}}
+  for(const p of MQ.hostPeers.values()){try{if(p.pc){p.pc.close();}}catch(e){}}
+  MQ.hostPeers.clear();
   if(MP.pend){try{MP.pend.pc.close();}catch(e){}}
   MP.peers.clear();MP.pend=null;for(const k of [...MP.rem.keys()]){mpDrop(k);}
   MP.on=false;MP.host=false;MP.id='';MP.n=0;mpStatus();
 }
 function mpMsg(p,m){
   if(!m||typeof m!=='object'){return;}
+  p.last=performance.now();
   switch(m.t){
     case 'wel':if(!MP.host){MP.id=String(m.id||'');mpSend(p,{t:'hi',id:MP.id,n:mpName(),look:LOOK});}break;
     case 'hi':{
@@ -5383,8 +5502,10 @@ function mpMsg(p,m){
       break;
     }
     case 'bye':if(!MP.host){mpDrop(String(m.id||''));mpStatus();}break;
+    case 'leave':mpClosed(p);break;
   }
 }
+
 /* ---------- Mitspieler (Figur, Fahrzeug, Kollisionen) ---------- */
 function mpLabel(r){
   const c=document.createElement('canvas');c.width=256;c.height=64;const g=c.getContext('2d');
@@ -5541,9 +5662,15 @@ function mpLocal(){
 function mpFrame(dt){
   if(!MP.on&&!MP.rem.size){return;}
   MP.acc+=dt;
-  if(MP.acc>=0.07&&MP.peers.size){
+  const slow=[...MP.peers.values()].some(p=>!(p.dc&&p.dc.readyState==='open'));
+  if(MP.acc>=(slow?0.1:0.07)&&MP.peers.size){
     MP.acc=0;const st=mpLocal();st.t='st';st.id=MP.id;const s=JSON.stringify(st);
-    for(const p of MP.peers.values()){if(p.dc&&p.dc.readyState==='open'){try{p.dc.send(s);}catch(e){}}}
+    for(const p of MP.peers.values()){mpTx(p,s);}
+  }
+  MP.chk=(MP.chk||0)+dt;
+  if(MP.chk>1){
+    MP.chk=0;const now=performance.now();
+    for(const p of [...MP.peers.values()]){if(p.opened&&now-p.last>9000){mpClosed(p);}}
   }
   const lob=[...MP.rem.values()].filter(x=>x.tg&&x.tg.l).sort((a,b)=>a.id<b.id?-1:(a.id>b.id?1:0));
   lob.forEach((x,i)=>{x.slot=i;});
@@ -5557,7 +5684,7 @@ const fbTs=()=>firebase.firestore.FieldValue.serverTimestamp();
 function fbCode(n){const A='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<n;i++){s+=A.charAt(Math.floor(Math.random()*A.length));}return s;}
 function fbErrText(e){
   const c=(e&&e.code)||'';
-  const M={'auth/email-already-in-use':'Diese E-Mail wird bereits verwendet.','auth/invalid-email':'Ungültige E-Mail-Adresse.','auth/weak-password':'Passwort zu schwach (mindestens 6 Zeichen).','auth/user-not-found':'E-Mail oder Passwort falsch.','auth/wrong-password':'E-Mail oder Passwort falsch.','auth/invalid-credential':'E-Mail oder Passwort falsch.','auth/missing-password':'Bitte ein Passwort eingeben.','auth/too-many-requests':'Zu viele Versuche – bitte kurz warten.','auth/network-request-failed':'Keine Verbindung zum Server.','auth/operation-not-allowed':'Diese Anmeldemethode ist im Firebase-Projekt nicht aktiviert (Authentication → Sign-in method).','auth/unauthorized-domain':'Diese Webseite ist in Firebase nicht freigegeben (Authentication → Einstellungen → Autorisierte Domains).','auth/popup-blocked':'Das Anmelde-Fenster wurde blockiert.','auth/popup-closed-by-user':'Anmeldung abgebrochen.','auth/cancelled-popup-request':'Anmeldung abgebrochen.','permission-denied':'Firestore verweigert den Zugriff – bitte die Regeln aus firestore.rules einfügen.','unavailable':'Server nicht erreichbar.','failed-precondition':'Firestore ist noch nicht eingerichtet (Firebase-Konsole → Firestore Database → Datenbank erstellen).'};
+  const M={'auth/email-already-in-use':'Dieser Name (oder diese E-Mail) ist bereits vergeben.','auth/invalid-email':'Ungültige E-Mail-Adresse.','auth/weak-password':'Passwort zu schwach (mindestens 6 Zeichen).','auth/user-not-found':'Name/E-Mail oder Passwort falsch.','auth/wrong-password':'Name/E-Mail oder Passwort falsch.','auth/invalid-credential':'Name/E-Mail oder Passwort falsch.','auth/missing-password':'Bitte ein Passwort eingeben.','auth/too-many-requests':'Zu viele Versuche – bitte kurz warten.','auth/network-request-failed':'Keine Verbindung zum Server.','auth/operation-not-allowed':'Diese Anmeldemethode ist im Firebase-Projekt nicht aktiviert (Authentication → Sign-in method).','auth/unauthorized-domain':'Diese Webseite ist in Firebase nicht freigegeben (Authentication → Einstellungen → Autorisierte Domains).','auth/popup-blocked':'Das Anmelde-Fenster wurde blockiert.','auth/popup-closed-by-user':'Anmeldung abgebrochen.','auth/cancelled-popup-request':'Anmeldung abgebrochen.','permission-denied':'Firestore verweigert den Zugriff – bitte die Regeln aus firestore.rules einfügen.','unavailable':'Server nicht erreichbar.','failed-precondition':'Firestore ist noch nicht eingerichtet (Firebase-Konsole → Firestore Database → Datenbank erstellen).'};
   return M[c]||((e&&e.message&&!c)?e.message:('Fehler: '+(c||(e&&e.message)||'unbekannt')));
 }
 function fbErr(e){FB.msg=fbErrText(e);try{console.warn('Firebase',e);}catch(_){}fbRender();}
@@ -5623,12 +5750,27 @@ function fbSaveLook(){
   clearTimeout(FB.saveT);
   FB.saveT=setTimeout(()=>{if(FB.user){FB.db.collection('users').doc(FB.user.uid).update({name:LOOK.name,look:LOOK}).catch(()=>{});}},1500);
 }
+/* Konten ohne E-Mail: aus dem Namen wird intern eine Adresse gebildet (Firebase verlangt eine) */
+const FB_MAILDOM='@rtg-player.app';
+function fbSlug(n){return String(n||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9._-]/g,'').slice(0,24);}
+function fbNameToEmail(n){
+  const sl=fbSlug(n);
+  if(sl.length<3){throw {message:'Der Name braucht mindestens 3 Buchstaben oder Zahlen.'};}
+  return sl+FB_MAILDOM;
+}
 async function fbRegister(name,email,pass){
-  if(name&&name.trim()){LOOK.name=name.trim().slice(0,14);lookSave();}
-  const c=await FB.auth.createUserWithEmailAndPassword(email,pass);
+  name=String(name||'').trim();
+  if(!name||name.indexOf('@')>=0){throw {message:'Zum Registrieren bitte einen Spielernamen eingeben (die E-Mail ist optional).'};}
+  const mail=(email&&email.trim())?email.trim():fbNameToEmail(name);
+  LOOK.name=name.slice(0,14);lookSave();
+  const c=await FB.auth.createUserWithEmailAndPassword(mail,pass);
   try{await c.user.updateProfile({displayName:LOOK.name});}catch(e){}
 }
-async function fbLogin(email,pass){await FB.auth.signInWithEmailAndPassword(email,pass);}
+async function fbLogin(id,pass){
+  id=String(id||'').trim();
+  if(!id){throw {message:'Bitte Name oder E-Mail eingeben.'};}
+  await FB.auth.signInWithEmailAndPassword(id.indexOf('@')>=0?id:fbNameToEmail(id),pass);
+}
 async function fbGoogle(){await FB.auth.signInWithPopup(new firebase.auth.GoogleAuthProvider());}
 async function fbLogout(){
   try{await fbCloseRoom();}catch(e){}
@@ -5661,61 +5803,49 @@ async function fbRemoveFriend(fid){
   try{await FB.db.collection('users').doc(fid).collection('friends').doc(me).delete();}catch(e){}
 }
 function fbOnline(p){const t=p&&p.lastSeen&&p.lastSeen.toMillis?p.lastSeen.toMillis():0;return Date.now()-t<80000;}
-/* ---------- Lobby: jeder angemeldete Spieler hat eine eigene Lobby, Freunde treten ihr bei ---------- */
+/* ---------- Lobby: jeder angemeldete Spieler hat eine eigene Lobby (MQTT-Thema), Freunde treten ihr bei ---------- */
 async function fbOpenLobby(){
   if(!FB.user||FB.room){return;}
   if(MP.on){mpLeave();}
-  const code=fbCode(5),ref=FB.db.collection('rooms').doc(code);
-  await ref.set({host:FB.user.uid,hostName:LOOK.name,created:fbTs(),updated:fbTs()});
-  FB.room={code,host:true};MP.on=true;MP.host=true;MP.id='h';FB.handled=new Set();
-  FB.roomUn=ref.collection('peers').onSnapshot(s=>{
-    s.docChanges().forEach(ch=>{
-      if(ch.type==='removed'){return;}
-      const d=ch.doc.data();if(!d||!d.offer||d.answer){return;}
-      const key=ch.doc.id+d.offer.slice(0,48);if(FB.handled.has(key)){return;}FB.handled.add(key);
-      mpFbHostAnswer(d.offer).then(ans=>ref.collection('peers').doc(ch.doc.id).update({answer:ans})).catch(fbErr);
-    });
-  },fbErr);
-  FB.roomT=setInterval(()=>{ref.update({updated:fbTs()}).catch(()=>{});},30000);
+  await mqConnect();
+  const id=MQ_CH.charAt(MQ.idx)+mqRand(11);
+  MQ.base='rtg/v1/l/'+id;
+  FB.room={code:id,host:true};MP.on=true;MP.host=true;MP.id='h';
+  await mqSub(MQ.base+'/in',mqHostIn);
   fbPresence();fbRender();
 }
 async function fbCloseRoom(){
-  clearInterval(FB.roomT);if(FB.roomUn){try{FB.roomUn();}catch(e){}FB.roomUn=null;}
-  const r=FB.room;FB.room=null;
-  if(r&&FB.db){
-    try{
-      if(r.host){
-        const ref=FB.db.collection('rooms').doc(r.code),ps=await ref.collection('peers').get();
-        const b=FB.db.batch();ps.docs.forEach(d=>b.delete(d.ref));b.delete(ref);await b.commit();
-      }else if(r.pref){await r.pref.delete();}
-    }catch(e){}
-  }
+  FB.room=null;
   mpLeave();
+  mqClose();
 }
-async function fbJoinLobby(code){
+async function fbJoinLobby(codeRaw){
+  const code=String(codeRaw||'').trim().toLowerCase();
   if(!FB.user){throw {message:'Bitte zuerst anmelden.'};}
-  const rs=await FB.db.collection('rooms').doc(code).get();
-  if(!rs.exists){throw {message:'Die Lobby existiert nicht mehr.'};}
+  const idx=MQ_CH.indexOf(code.charAt(0));
+  if(idx<0||code.length<8){throw {message:'Die Lobby ist nicht mehr gültig.'};}
+  if(FB.room&&FB.room.code===code){return;}
   await fbCloseRoom();
-  const g=await mpFbGuestOffer(),pref=FB.db.collection('rooms').doc(code).collection('peers').doc(FB.user.uid);
-  await pref.set({offer:g.offer,name:LOOK.name,created:fbTs()});
-  FB.room={code,host:false,pref};
-  FB.roomUn=pref.onSnapshot(async s=>{
-    const d=s.data();
-    if(d&&d.answer&&!g.pend.answered){g.pend.answered=true;try{await g.pend.pc.setRemoteDescription(mpDec(d.answer));}catch(e){fbErr(e);}}
-  },fbErr);
+  await mqConnect(idx);
+  const gid=mqRand(10);MQ.base='rtg/v1/l/'+code;
+  FB.room={code,host:false};
+  const g=await mpGuestOffer(gid);
+  await mqSub(MQ.base+'/g/'+gid,m=>mqGuestIn(g.pend,m));
+  mqPub(MQ.base+'/in',{t:'join',g:gid,name:LOOK.name,offer:g.offer});
+  setTimeout(()=>{
+    if(FB.room&&FB.room.code===code&&!g.pend.answered&&!g.pend.opened){
+      try{toast('Die Lobby antwortet nicht',2500);}catch(e){}
+      fbLeaveLobby().catch(fbErr);
+    }
+  },15000);
   fbPresence();fbRender();
 }
 async function fbLeaveLobby(){await fbCloseRoom();await fbOpenLobby();}
 function fbLobbyLost(){
-  clearInterval(FB.roomT);if(FB.roomUn){try{FB.roomUn();}catch(e){}FB.roomUn=null;}
-  FB.room=null;
+  FB.room=null;mqClose();
   setTimeout(()=>{fbOpenLobby().catch(fbErr);},200);
 }
-function fbOnOpen(){
-  if(FB.room&&!FB.room.host&&FB.room.pref){FB.room.pref.delete().catch(()=>{});}
-  fbRender();
-}
+function fbOnOpen(){fbRender();}
 async function fbInvite(fid){
   if(!FB.room||!FB.room.host){throw {message:'Verlasse zuerst die fremde Lobby.'};}
   await FB.db.collection('users').doc(fid).collection('invites').doc(FB.user.uid).set({from:FB.user.uid,fromName:LOOK.name,room:FB.room.code,created:fbTs()});
@@ -5745,14 +5875,15 @@ function acctBuild(pane){
   box.appendChild(uiMk('p','mph',{id:'fbmsg'}));
   const au=uiMk('div','mpbox');box.appendChild(au);
   const lab=uiMk('div','lbl');lab.textContent='Konto: Cloud-Speicherstand, Freunde und Online-Spiel';au.appendChild(lab);
-  const nm=uiMk('input','tin',{type:'text',maxlength:'14',placeholder:'Spielername (nur bei Registrierung)',autocomplete:'nickname'});nm.value=LOOK.name==='Spieler'?'':LOOK.name;au.appendChild(nm);
-  const em=uiMk('input','tin',{type:'email',placeholder:'E-Mail',autocomplete:'email'});au.appendChild(em);
+  const nm=uiMk('input','tin',{type:'text',maxlength:'60',placeholder:'Name oder E-Mail',autocomplete:'username'});nm.value=LOOK.name==='Spieler'?'':LOOK.name;au.appendChild(nm);
   const pw=uiMk('input','tin',{type:'password',placeholder:'Passwort (mind. 6 Zeichen)',autocomplete:'current-password'});au.appendChild(pw);
+  const em=uiMk('input','tin',{type:'email',placeholder:'E-Mail (optional, nur bei Registrierung)',autocomplete:'email'});au.appendChild(em);
+  au.appendChild(uiMk('p','mph',{id:'fbhint'}));$('fbhint').textContent='Name und Passwort genügen. Wer sich ohne E-Mail registriert, meldet sich später auch nur mit Name und Passwort an.';
   const row=uiMk('div','mprow2');au.appendChild(row);
   const bl=uiBtn(row,UI_IC.go,'Anmelden'),br=uiBtn(row,UI_IC.add,'Registrieren'),bg=uiBtn(row,'<svg viewBox="0 0 24 24"><path d="M12.00 2.80L19.97 7.40L19.97 16.60L12.00 21.20L4.03 16.60L4.03 7.40Z"/><path d="M12 8v8M8 12h8"/></svg>','Mit Google');
   const run=async fn=>{if(!fbInit()){FB.msg='Online-Dienst nicht erreichbar (offline?).';fbRender();return;}FB.msg='';fbRender();try{await fn();}catch(e){fbErr(e);}};
-  bl.addEventListener('click',()=>run(()=>fbLogin(em.value.trim(),pw.value)));
-  br.addEventListener('click',()=>run(()=>fbRegister(nm.value,em.value.trim(),pw.value)));
+  bl.addEventListener('click',()=>run(()=>fbLogin(nm.value,pw.value)));
+  br.addEventListener('click',()=>run(()=>fbRegister(nm.value,em.value,pw.value)));
   bg.addEventListener('click',()=>run(()=>fbGoogle()));
   fbRender();
 }
@@ -5785,7 +5916,7 @@ function fbRender(){
   // Lobby
   const lb=$('fblob');lb.innerHTML='';
   const t=uiMk('div','mprow on');t.textContent=(FB.room&&!FB.room.host)?'Du bist in der Lobby eines Freundes':'Deine Lobby';lb.appendChild(t);
-  for(const r of MP.rem.values()){const d=uiMk('div','mprow');d.textContent='● '+r.n;lb.appendChild(d);}
+  for(const r of MP.rem.values()){const d=uiMk('div','mprow'),pp=MP.peers.get(r.id);d.textContent='● '+r.n+(pp?(pp.rtc?'  ·  direkt':'  ·  Relay'):'');lb.appendChild(d);}
   if(!MP.rem.size){const d=uiMk('div','mprow dim');d.textContent=(FB.room&&!FB.room.host)?'Verbinde …':'Noch allein – lade Freunde ein oder tritt ihrer Lobby bei.';lb.appendChild(d);}
   if(FB.room&&!FB.room.host){const b=uiBtn(lb,UI_IC.x,'Lobby verlassen');b.addEventListener('click',()=>fbLeaveLobby().catch(fbErr));}
   // Anfragen + Einladungen
@@ -9054,6 +9185,5 @@ addEventListener('pointerdown',()=>{initAudio();},{once:true});addEventListener(
 })();
 </textarea>
 <script>(0,eval)(document.getElementById('src').value);</script>
-<script src="https://niemand-nxs.github.io/HUB/nxs-chat.js" defer></script>
 </body>
 </html>
