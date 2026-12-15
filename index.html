@@ -5295,7 +5295,7 @@ function spawnToggle(){
 
 /* ===================== MEHRSPIELER: Konto, Freunde, Lobby (Firebase) + Spiel direkt per WebRTC ===================== */
 const MP={on:false,host:false,id:'',n:0,peers:new Map(),rem:new Map(),pend:null,acc:0};
-const MP_ICE={iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']}]};
+const MP_ICE={get iceServers(){return window.NXS_NET?NXS_NET.iceNow():[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']}]}};
 function mpName(){return String(LOOK.name||'Spieler').slice(0,14);}
 function mpEnc(d){return btoa(unescape(encodeURIComponent(JSON.stringify({t:d.type,s:d.sdp}))));}
 function mpDec(c){const o=JSON.parse(decodeURIComponent(escape(atob(String(c).replace(/\s+/g,'')))));if(!o||!o.t||!o.s){throw new Error('bad');}return {type:o.t,sdp:o.s};}
