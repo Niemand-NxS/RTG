@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="de">
 <head>
+<script src="https://niemand-nxs.github.io/HUB/nxs-net.js"></script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>RTG – Reckless Throttle Garage</title>
@@ -5321,15 +5322,15 @@ function mqConnect(want){
   if(MQ.connecting){return MQ.connecting;}
   MQ.connecting=new Promise((res,rej)=>{
     if(typeof mqtt==='undefined'){MQ.connecting=null;rej({message:'MQTT-Bibliothek nicht geladen (offline?)'});return;}
-    const list=want===undefined?MQ_BROKERS.map((u,i)=>i):[want];let k=0;
+    const list=(want===undefined?MQ_BROKERS.map((u,i)=>i):[want]).flatMap(i=>(window.NXS_NET?NXS_NET.mq([MQ_BROKERS[i]]):[MQ_BROKERS[i]]).map(u=>[i,u]));let k=0;
     const next=()=>{
       if(k>=list.length){MQ.connecting=null;rej({message:'Kein MQTT-Broker erreichbar'});return;}
-      const idx=list[k++],url=MQ_BROKERS[idx];let done=false,c;
+      const [idx,url]=list[k++];let done=false,c;
       try{c=mqtt.connect(url,{clientId:'rtg_'+mqRand(12),clean:true,keepalive:30,connectTimeout:6000,reconnectPeriod:0});}catch(e){next();return;}
       const to=setTimeout(()=>{if(!done){done=true;try{c.end(true);}catch(e){}next();}},7500);
       c.on('connect',()=>{
         if(done){return;}done=true;clearTimeout(to);
-        MQ.c=c;MQ.ok=true;MQ.idx=idx;MQ.connecting=null;mqWire(c);res();
+        if(window.NXS_NET&&!NXS_NET.isRelay(url))NXS_NET.set('mq',true);MQ.c=c;MQ.ok=true;MQ.idx=idx;MQ.connecting=null;mqWire(c);res();
       });
       c.on('error',()=>{if(!done){done=true;clearTimeout(to);try{c.end(true);}catch(e){}next();}});
     };
@@ -9185,5 +9186,6 @@ addEventListener('pointerdown',()=>{initAudio();},{once:true});addEventListener(
 })();
 </textarea>
 <script>(0,eval)(document.getElementById('src').value);</script>
+<script src="https://niemand-nxs.github.io/HUB/nxs-chat.js" defer></script>
 </body>
 </html>
